@@ -21,6 +21,7 @@ package de.syss.MifareClassicTool;
 import android.content.Context;
 import android.nfc.Tag;
 import android.nfc.TagLostException;
+import android.os.SystemClock;
 import android.nfc.tech.MifareClassic;
 import android.nfc.tech.NfcA;
 import android.util.Log;
@@ -66,6 +67,17 @@ public class MCReader {
     private ArrayList<String> mKeysWithOrder;
     private boolean mHasAllZeroKey = false;
     private boolean cancelCreateKeyMap = false;
+    /**
+     * Timeout (ms) for transceive operations. Android's default is much
+     * higher, which makes every failed operation very slow. Tuning knob.
+     */
+    private static final int TRANSCEIVE_TIMEOUT_MS = 250;
+    /** Attempts to read a single block before giving up (NO_DATA). */
+    private static final int BLOCK_READ_ATTEMPTS = 2;
+    /** Max consecutive RF-loss recoveries per sector in the key map build. */
+    private static final int MAX_RF_RECOVERIES = 3;
+    /** True if the last authenticate() call ended with a TagLostException. */
+    private boolean mLastAuthTagLost = false;
 
     /**
      * Initialize a MIFARE Classic reader for the given tag.
@@ -204,6 +216,11 @@ public class MCReader {
     public String[] readSector(int sectorIndex, byte[] key,
             boolean useAsKeyB) throws TagLostException {
         boolean auth = authenticate(sectorIndex, key, useAsKeyB);
+        if (!auth && mLastAuthTagLost) {
+            // RF loss, not a wrong key. Do not silently skip the sector.
+            throw new TagLostException("Tag lost during authentication in "
+                    + "readSector(...)");
+        }
         String[] ret = null;
         // Read sector.
         if (auth) {
@@ -216,37 +233,44 @@ public class MCReader {
                 lastBlock = firstBlock + 16;
             }
             for (int i = firstBlock; i < lastBlock; i++) {
-                try {
-                    byte[] blockBytes = mMFC.readBlock(i);
-                    // mMFC.readBlock(i) must return 16 bytes or throw an error.
-                    // At least this is what the documentation says.
-                    // On Samsung's Galaxy S5 and Sony's Xperia Z2 however, it
-                    // sometimes returns < 16 bytes for unknown reasons.
-                    // Update: Aaand sometimes it returns more than 16 bytes...
-                    // The appended byte(s) are 0x00.
-                    if (blockBytes.length < 16) {
-                        throw new IOException();
+                byte[] blockBytes = null;
+                for (int attempt = 0;
+                        attempt < BLOCK_READ_ATTEMPTS && blockBytes == null;
+                        attempt++) {
+                    try {
+                        byte[] raw = mMFC.readBlock(i);
+                        // mMFC.readBlock(i) must return 16 bytes or throw an
+                        // error. On some devices (Galaxy S5, Xperia Z2) it
+                        // returns < 16 bytes, or > 16 bytes padded with 0x00.
+                        if (raw.length < 16) {
+                            throw new IOException();
+                        }
+                        if (raw.length > 16) {
+                            raw = Arrays.copyOf(raw, 16);
+                        }
+                        blockBytes = raw;
+                    } catch (TagLostException e) {
+                        throw e;
+                    } catch (IOException e) {
+                        // Could not read block (RF glitch, or the block is
+                        // not readable with this key/access conditions).
+                        Log.d(LOG_TAG, "(Recoverable) Error while reading "
+                                + "block " + i + " from tag (attempt "
+                                + (attempt + 1) + ").");
+                        if (!isConnected()) {
+                            throw new TagLostException(
+                                    "Tag removed during readSector(...)");
+                        }
+                        // After an error, a re-authentication is needed.
+                        authenticate(sectorIndex, key, useAsKeyB);
+                        if (mLastAuthTagLost) {
+                            throw new TagLostException(
+                                    "Tag lost during readSector(...)");
+                        }
                     }
-                    if (blockBytes.length > 16) {
-                        blockBytes = Arrays.copyOf(blockBytes,16);
-                    }
-
-                    blocks.add(Common.bytes2Hex(blockBytes));
-                } catch (TagLostException e) {
-                    throw e;
-                } catch (IOException e) {
-                    // Could not read block.
-                    // (Maybe due to key/authentication method.)
-                    Log.d(LOG_TAG, "(Recoverable) Error while reading block "
-                            + i + " from tag.");
-                    blocks.add(NO_DATA);
-                    if (!isConnected()) {
-                        throw new TagLostException(
-                                "Tag removed during readSector(...)");
-                    }
-                    // After an error, a re-authentication is needed.
-                    authenticate(sectorIndex, key, useAsKeyB);
                 }
+                blocks.add(blockBytes != null
+                        ? Common.bytes2Hex(blockBytes) : NO_DATA);
             }
             ret = blocks.toArray(new String[0]);
             int last = ret.length -1;
@@ -484,6 +508,8 @@ public class MCReader {
             String[] keys = new String[2];
             boolean[] foundKeys = new boolean[] {false, false};
             boolean auth;
+            int rfRecoveries = 0;
+            long sectorStart = SystemClock.elapsedRealtime();
 
             // Check next sector against all keys (lines) with
             // authentication method A and B.
@@ -536,6 +562,23 @@ public class MCReader {
                             }
                             // Repeat last loop (do not incr. j).
                             continue;
+                        } else if (rfRecoveries < MAX_RF_RECOVERIES) {
+                            // Bounded recovery: re-select the tag and retry
+                            // the same key, instead of dropping the whole
+                            // key map on a single RF glitch.
+                            rfRecoveries++;
+                            Log.d(LOG_TAG, "RF recovery " + rfRecoveries + "/"
+                                    + MAX_RF_RECOVERIES + " on sector "
+                                    + mKeyMapStatus);
+                            close();
+                            SystemClock.sleep(100);
+                            try {
+                                connect();
+                            } catch (Exception ex) {
+                                error = true;
+                                break keysloop;
+                            }
+                            continue;
                         } else {
                             error = true;
                             break keysloop;
@@ -585,6 +628,10 @@ public class MCReader {
                     }
                 }
             }
+            Log.d(LOG_TAG, "Key map: sector " + mKeyMapStatus + " took "
+                    + (SystemClock.elapsedRealtime() - sectorStart)
+                    + " ms (A=" + foundKeys[0] + ", B=" + foundKeys[1]
+                    + ", rfRecoveries=" + rfRecoveries + ")");
             mKeyMapStatus++;
         } else {
             error = true;
@@ -1050,6 +1097,7 @@ public class MCReader {
             return false;
         }
         boolean ret = false;
+        mLastAuthTagLost = false;
         for (int i = 0; i < retryCount+1; i++) {
             try {
                 if (!useAsKeyB) {
@@ -1059,6 +1107,11 @@ public class MCReader {
                     // Key B.
                     ret = mMFC.authenticateSectorWithKeyB(sectorIndex, key);
                 }
+            } catch (TagLostException e) {
+                Log.d(LOG_TAG, "Tag lost while authenticating sector "
+                        + sectorIndex);
+                mLastAuthTagLost = true;
+                return false;
             } catch (IOException | ArrayIndexOutOfBoundsException | SecurityException e) {
                 Log.d(LOG_TAG, "Error authenticating with tag.");
                 return false;
@@ -1231,6 +1284,11 @@ public class MCReader {
             Thread t = new Thread(() -> {
                 try {
                     mMFC.connect();
+                    try {
+                        mMFC.setTimeout(TRANSCEIVE_TIMEOUT_MS);
+                    } catch (RuntimeException ignored) {
+                        // Keep the platform default if it can't be set.
+                    }
                 } catch (IOException | RuntimeException ex) {
                     // The SecurityException (RuntimeException subclass) is thrown
                     // when an old stored Tag object is used.
